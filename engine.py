@@ -38,6 +38,25 @@ from proxy import HTTPProxyRelay, request_proxy_context
 
 log = logging.getLogger("muse2api")
 
+# JS 模板的参数插入：模板本身是 JavaScript，注释/正则里都可能出现 %（线上临时版本
+# 就因为 JS 注释里的 100% 让 Python % 格式化在格式化模板时抛 ValueError）。这里只做
+# 一次占位符替换，模板里的 % 与 { } 原样保留，参数先 json.dumps 转义再塞进去。
+_JS_ARG_RE = re.compile(r"__MUSE_JS_ARG(\d+)__")
+
+
+def _js_call(template: str, *args) -> str:
+    """把 JSON 参数填进 JS 模板；模板里的 % / { } 不参与任何格式化。"""
+    def repl(match):
+        index = int(match.group(1))
+        if index > len(args):
+            return match.group(0)
+        return json.dumps(args[index - 1])
+    script = _JS_ARG_RE.sub(repl, template)
+    if _JS_ARG_RE.search(script):
+        # 漏传参数会让 JS 直接语法/引用错误，静默发出去只会表现为"一直没有视频"。
+        log.warning("JS 模板还有未替换的参数占位符: %s", _JS_ARG_RE.findall(script))
+    return script
+
 
 def _malloc_trim() -> None:
     """Linux/glibc 下主动把空闲堆内存归还操作系统（Python 解码大视频后 RSS 常滞留）。"""
@@ -1846,8 +1865,12 @@ class MuseEngine:
                       and src and src not in baseline_sources
                       and time.time() >= viewer_retry_at):
                     # 聊天里只有封面：点开查看器取真正的 <video> 源，绝不拿封面冒充成品。
+                    # 原片常有 16 MB：把本次任务剩余预算告诉查看器，延长等待也不会越过任务超时。
+                    local = getattr(self, "_local", None)
+                    if local is not None:
+                        local.viewer_deadline = deadline
                     resolved = self._open_video_viewer(src)
-                    viewer_retry_at = time.time() + 20.0
+                    viewer_retry_at = time.time() + 10.0
                     if resolved and resolved.get("src") and resolved["src"] not in baseline_sources:
                         found = dict(att)
                         found.update({"vSrc": resolved["src"], "w": resolved["w"],
@@ -2038,15 +2061,18 @@ class MuseEngine:
     # 2026-12-13 起 muse 聊天里的视频附件只画封面（data-hatch-video-ready="false"，
     # 里面只有 <img>），<video> 要点开查看器（role=dialog）才挂载。封面绝不能当成品交付，
     # 所以这里点开查看器、等对话框里出现真正可播放的 <video> 再返回它的源。
+    # 模板用 _js_call 插参数（不用 %）：JS 注释/正则里的 % 曾让线上临时版本在
+    # Python % 格式化时直接抛 ValueError。参数由 _js_call 做 json.dumps 转义。
     _OPEN_VIDEO_VIEWER_JS = r"""(function(src){
       var img=[...document.querySelectorAll('img')].find(function(m){return (m.currentSrc||m.src||'')===src;});
       if(!img) return 'no-poster';
       var box=img.closest('[data-testid^="hatch-chat-attachment-presentation-"]');
-      var b=img.closest('button,[role=button]') || (box && box.querySelector('[data-hatch-thread-media]'));
+      // 优先点击真正的视频媒体触发器 [data-hatch-thread-media]（稳定打开 lightbox）
+      var b=(box && box.querySelector('[data-hatch-thread-media]')) || img.closest('button,[role=button]');
       if(!b||!box||!box.contains(b)) return 'no-button';
       if(b.disabled||b.getAttribute('aria-disabled')==='true') return 'disabled';
       b.click(); return 'clicked';
-    })(%s)"""
+    })(__MUSE_JS_ARG1__)"""
     _VIEWER_VIDEO_JS = r"""(function(stale){
       var best=null;
       document.querySelectorAll('video').forEach(function(v){
@@ -2056,21 +2082,45 @@ class MuseEngine:
         if(!v.closest('[role=dialog],[aria-modal=true],[data-hatch-media-lightbox="true"]')) return;
         if(v.closest('[aria-hidden=true]') || v.closest('[data-testid^="hatch-chat-attachment-presentation-"]')) return;
         if(!v.offsetWidth || !v.offsetHeight) return;
+        if((v.readyState||0) < 2) return;
         if(!(v.videoWidth>0)||!(v.videoHeight>0)) return;
-        if(!(v.duration>0)||!isFinite(v.duration)) return;
-        var area=v.videoWidth*v.videoHeight;
-        if(!best||area>best.area) best={src:s,w:v.videoWidth,h:v.videoHeight,area:area,dur:v.duration};
+        // 某些浏览器/流式 MP4 在 readyState>=2 时 duration 仍可能是 NaN/Infinity，
+        // 不能因此直接拒收，交由后续 extract_bytes + ftyp/EBML 魔数校验确认。
+        var dur=(v.duration&&isFinite(v.duration)&&v.duration>0)?v.duration:0;
+        var area=v.offsetWidth*v.offsetHeight;
+        if(!best||area>best.area) best={src:s,w:v.videoWidth,h:v.videoHeight,area:area,dur:dur,rs:v.readyState||0};
       });
       return JSON.stringify(best);
-    })(%s)"""
+    })(__MUSE_JS_ARG1__)"""
     _DIALOG_VIDEO_SRCS_JS = (
         "JSON.stringify([].slice.call(document.querySelectorAll("
         "'[role=dialog] video,[aria-modal=true] video,[data-hatch-media-lightbox=\"true\"] video')).map(function(v){"
         "return v.currentSrc||v.src||'';}))"
     )
+    # 查看器是否还开着、是否已经明确报媒体错误（后者不该继续等）。
+    _VIEWER_STATE_JS = (
+        "(function(){var ds=[].slice.call(document.querySelectorAll("
+        "'[data-hatch-media-lightbox=\"true\"],[role=dialog],[aria-modal=true]'));"
+        "if(!ds.length)return 'closed';"
+        "for(var i=0;i<ds.length;i++){"
+        "var vs=[].slice.call(ds[i].querySelectorAll('video'));"
+        "for(var j=0;j<vs.length;j++){if(vs[j].error)return 'error';}"
+        "var t=(ds[i].innerText||'').slice(0,400);"
+        "if(/failed to load|could not load|can.?t be played|unable to play|"
+        "\\u65e0\\u6cd5\\u64ad\\u653e|\\u65e0\\u6cd5\\u52a0\\u8f7d|\\u52a0\\u8f7d\\u5931\\u8d25|"
+        "\\u64ad\\u653e\\u5931\\u8d25|\\u51fa\\u9519\\u4e86/i.test(t))return 'error';}"
+        "return 'open';})()"
+    )
+    _VIEWER_FIRST_WAIT = 25.0    # 首轮等待：原片 16 MB 通常这时已能出 readyState>=2
+    _VIEWER_MAX_WAIT = 60.0      # 首轮没等到、但弹窗仍开且无媒体错误时，总共最多再等到 60s
 
-    def _open_video_viewer(self, poster_src: str, timeout: float = 25.0) -> dict | None:
-        """点开视频封面，在查看器里等真正可播放的 <video>；取不到就关掉查看器返回 None。"""
+    def _open_video_viewer(self, poster_src: str, timeout: float = 60.0) -> dict | None:
+        """点开视频封面，在查看器里等真正可播放的 <video>；取不到就关掉查看器返回 None。
+
+        原片常有 16 MB，25 秒内没加载完就关查看器会导致外层循环反复重开、反复下载。
+        所以首轮等待结束后只要弹窗仍开着且没有明确媒体错误，就延长一次到总计最多
+        _VIEWER_MAX_WAIT，且不越过 _generate_attached 设置的本次任务剩余时间。
+        """
         if not self.page:
             return None
         # 上一个任务若残留了查看器，它里面的旧视频不算本次结果
@@ -2080,32 +2130,82 @@ class MuseEngine:
         except Exception:  # noqa: BLE001
             stale = []
         try:
-            opened = self.page.js(self._OPEN_VIDEO_VIEWER_JS % json.dumps(poster_src))
+            opened = self.page.js(_js_call(self._OPEN_VIDEO_VIEWER_JS, poster_src))
         except Exception as exc:  # noqa: BLE001
             opened = "error: %s" % type(exc).__name__
         if opened != "clicked":
             log.warning("视频附件只有封面，没能打开查看器（%s）", opened)
             return None
         best, stable = None, 0
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            time.sleep(0.5)
+        started = time.time()
+        max_deadline = started + min(timeout, self._VIEWER_MAX_WAIT)
+        # 不越过外层本次任务的剩余时间（外层可能给更短的预算）
+        # 外层 _wait_attachment 记录在 thread-local 上：多个线程各自驱动自己的页面，
+        # 不能用一个实例属性互相覆盖预算。
+        task_deadline = getattr(getattr(self, "_local", None), "viewer_deadline", None)
+        if task_deadline:
+            max_deadline = min(max_deadline, task_deadline)
+        deadline = min(started + self._VIEWER_FIRST_WAIT, max_deadline)
+        # 本次已消费：不留给下一个任务的查看器（否则旧的小预算会一直钳住后续等待）。
+        local = getattr(self, "_local", None)
+        if local is not None:
             try:
-                raw = self.page.js(self._VIEWER_VIDEO_JS % json.dumps(stale))
+                del local.viewer_deadline
+            except AttributeError:
+                pass
+
+        def poll_once() -> bool:
+            """取样一次查看器里的视频；同一个源稳定两次就算取到。"""
+            nonlocal best, stable
+            try:
+                raw = self.page.js(_js_call(self._VIEWER_VIDEO_JS, stale))
                 cur = json.loads(raw) if raw else None
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                # CDP 偶发失败不该被静默当成"还没有视频"：留痕，继续等。
+                log.debug("读取查看器视频失败: %s", exc)
                 cur = None
             if not cur:
-                continue
+                return False
             if best and cur["src"] == best["src"]:
                 stable += 1
             else:
                 best, stable = cur, 0
-            if stable >= 2:     # 同一个视频源稳定出现约 1 秒：已可取回
+            return stable >= 2     # 同一个视频源稳定出现约 1 秒：已可取回
+
+        while time.time() < deadline:
+            time.sleep(max(0, min(0.5, deadline - time.time())))
+            if poll_once():
                 break
+        if not best and max_deadline > time.time():
+            # 首轮没等到：大原片（常见 16 MB）可能还在下载。弹窗仍开且未报媒体
+            # 错误才延长一次；关闭或已明确加载失败就不必再耗时间。
+            try:
+                state = self.page.js(self._VIEWER_STATE_JS)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("读取查看器状态失败: %s", exc)
+                state = "unknown"
+            if state == "open" and max_deadline > time.time():
+                log.info("查看器里的原片仍在加载，延长等待到最多 %.0fs", max_deadline - started)
+                deadline = max_deadline
+                while time.time() < deadline:
+                    time.sleep(max(0, min(0.5, deadline - time.time())))
+                    if poll_once():
+                        break
         if not best:
+            try:
+                diag = self.page.js("""(function(){
+                  var lbs=document.querySelectorAll('[role=dialog],[aria-modal=true],[data-hatch-media-lightbox]').length;
+                  var vs=[].slice.call(document.querySelectorAll('video')).map(function(v){
+                    return {rs:v.readyState,vw:v.videoWidth,vh:v.videoHeight,ow:v.offsetWidth,oh:v.offsetHeight,
+                            dur:String(v.duration),dlg:!!v.closest('[role=dialog],[aria-modal=true]'),
+                            lb:!!v.closest('[data-hatch-media-lightbox]'),hid:!!v.closest('[aria-hidden=true]')};
+                  });
+                  return JSON.stringify({lbs:lbs,vids:vs.slice(0,6)});
+                })()""")
+            except Exception:
+                diag = ""
             self._close_viewer()
-            log.warning("查看器里没有出现可播放的视频，继续等待")
+            log.warning("查看器里没有出现可播放的视频，继续等待 (diag=%s)", diag)
             return None
         return best
 
@@ -2576,7 +2676,7 @@ class MuseEngine:
       if(!b||!box||!box.contains(b)) return 'no-button';
       if(b.disabled||b.getAttribute('aria-disabled')==='true') return 'disabled';
       b.click(); return 'clicked';
-    })(%s)"""
+    })(__MUSE_JS_ARG1__)"""
     _VIEWER_IMG_JS = r"""(function(src, minW){
       var best=null;
       document.querySelectorAll('img').forEach(function(m){
@@ -2588,7 +2688,7 @@ class MuseEngine:
           dialog:!!m.closest('[role=dialog],[aria-modal=true]')};
       });
       return JSON.stringify(best);
-    })(%s, %s)"""
+    })(__MUSE_JS_ARG1__, __MUSE_JS_ARG2__)"""
     _CLOSE_VIEWER_JS = (
         "(function(){var t=document.activeElement||document.body;"
         "['keydown','keyup'].forEach(function(k){t.dispatchEvent(new KeyboardEvent(k,"
@@ -2602,7 +2702,7 @@ class MuseEngine:
         if not src or not w or max(w, h) >= 1000:
             return None
         try:
-            opened = self.page.js(self._OPEN_VIEWER_JS % json.dumps(src))
+            opened = self.page.js(_js_call(self._OPEN_VIEWER_JS, src))
         except Exception as exc:  # noqa: BLE001
             opened = "error: %s" % type(exc).__name__
         if opened != "clicked":
@@ -2613,7 +2713,7 @@ class MuseEngine:
         while time.time() < deadline:
             time.sleep(0.5)
             try:
-                raw = self.page.js(self._VIEWER_IMG_JS % (json.dumps(src), w))
+                raw = self.page.js(_js_call(self._VIEWER_IMG_JS, src, w))
                 cur = json.loads(raw) if raw else None
             except Exception:  # noqa: BLE001
                 cur = None
@@ -2630,13 +2730,13 @@ class MuseEngine:
         return best
 
     _CLOSE_VIEWER_BTN_JS = (
-        "(function(){var d=document.querySelector('[role=dialog],[aria-modal=true]');"
+        "(function(){var d=document.querySelector('[data-hatch-media-lightbox=\"true\"],[role=dialog],[aria-modal=true]');"
         "if(!d)return 'none';"
         "var b=d.querySelector('button[aria-label=\"Close\" i],button[aria-label*=\"close\" i],"
         "button[aria-label*=\"关闭\"]');"
         "if(!b)return 'no-button';b.click();return 'clicked';})()"
     )
-    _DIALOG_OPEN_JS = "!!document.querySelector('[role=dialog],[aria-modal=true]')"
+    _DIALOG_OPEN_JS = "!!document.querySelector('[data-hatch-media-lightbox=\"true\"],[role=dialog],[aria-modal=true]')"
 
     def _close_viewer(self):
         """关掉媒体查看器。

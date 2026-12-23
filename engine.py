@@ -38,6 +38,16 @@ from proxy import HTTPProxyRelay, request_proxy_context
 
 log = logging.getLogger("muse2api")
 
+
+def _malloc_trim() -> None:
+    """Linux/glibc 下主动把空闲堆内存归还操作系统（Python 解码大视频后 RSS 常滞留）。"""
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
 ATT_SEL = '[data-testid^="hatch-chat-attachment-presentation-"]'
 # 参考素材上限对齐 muse.ai 网页端（maxFilesPerUpload=10 / maxFileSize=40 MiB /
 # maxVideoDurationSeconds=120）。常量名沿用 *_IMAGES，但统计的是全部素材。
@@ -472,6 +482,7 @@ class MuseEngine:
     def start(self):
         with self._start_lock:
             if self.proc and self.proc.poll() is None and self.browser:
+                self._last_activity = time.monotonic()
                 return
             env = dict(os.environ)
             env.setdefault("HOME", self.cfg.home_dir)
@@ -479,9 +490,20 @@ class MuseEngine:
             args = [
                 self.cfg.chromium,
                 "--headless=new", "--no-sandbox", "--disable-gpu",
+                "--disable-software-rasterizer",
                 "--disable-dev-shm-usage", "--disable-background-networking",
+                "--disable-component-update", "--disable-sync",
+                "--disable-default-apps", "--disable-extensions",
+                "--disable-breakpad", "--disable-crash-reporter",
+                "--disable-domain-reliability",
+                "--disable-client-side-phishing-detection",
+                "--disable-features=OptimizationHints,MediaRouter,Translate,BackForwardCache,AudioServiceOutOfProcess",
+                "--mute-audio",
                 "--no-first-run", "--no-default-browser-check",
                 "--autoplay-policy=no-user-gesture-required",
+                "--renderer-process-limit=1",
+                "--disk-cache-size=1048576",
+                "--media-cache-size=1048576",
                 "--window-size=1440,2400",
                 f"--remote-debugging-port={self.cfg.cdp_port}",
                 "--remote-allow-origins=*",
@@ -494,6 +516,7 @@ class MuseEngine:
                     v = http_json(self._debug_url(), timeout=1)
                     if v and "webSocketDebuggerUrl" in v:
                         self.browser = CDP(v["webSocketDebuggerUrl"], timeout=180)
+                        self._last_activity = time.monotonic()
                         return
                 except Exception:
                     pass
@@ -520,12 +543,19 @@ class MuseEngine:
                 try:
                     v = http_json(self._debug_url(), timeout=2)
                     self.browser = CDP(v["webSocketDebuggerUrl"], timeout=180)
+                    self._last_activity = time.monotonic()
                     return
                 except Exception as exc:  # noqa: BLE001
                     last = exc
                     time.sleep(1)
             self._reap_proc()
             raise MuseGenerationError(f"Chromium 启动失败: {last}")
+
+    def touch_activity(self):
+        self._last_activity = time.monotonic()
+
+    def is_running(self) -> bool:
+        return bool(self.proc and self.proc.poll() is None)
 
     def _reap_proc(self, terminate_timeout: float = 10, kill_timeout: float = 5):
         proc = self.proc
@@ -553,31 +583,60 @@ class MuseEngine:
 
     def stop(self):
         with self._start_lock:
-            self._close_page()
-            if self.browser:
-                with self._contexts_lock:
-                    for ctx_id in list(self._active_contexts):
-                        try:
-                            self.browser.send("Target.disposeBrowserContext", {"browserContextId": ctx_id})
-                        except Exception:
-                            pass
-                    self._active_contexts.clear()
-                try:
-                    self.browser.close()
-                except Exception:
-                    pass
-                self.browser = None
-            self._reap_proc()
+            self._stop_locked()
+
+    def _stop_locked(self):
+        self._close_page()
+        if self.browser:
             with self._contexts_lock:
-                relays = list(self._proxy_relays)
-                self._proxy_relays.clear()
-            for relay in relays:
-                relay.close()
+                for ctx_id in list(self._active_contexts):
+                    try:
+                        self.browser.send("Target.disposeBrowserContext", {"browserContextId": ctx_id})
+                    except Exception:
+                        pass
+                self._active_contexts.clear()
+            try:
+                self.browser.close()
+            except Exception:
+                pass
+            self.browser = None
+        self._reap_proc()
+        with self._contexts_lock:
+            relays = list(self._proxy_relays)
+            self._proxy_relays.clear()
+        for relay in relays:
+            relay.close()
+        with self._contexts_lock:
+            download_dirs = list(self._download_dirs)
+            self._download_dirs.clear()
+        for directory in download_dirs:
+            shutil.rmtree(directory, ignore_errors=True)
+
+    def stop_if_idle(self, idle_seconds: float, is_busy=None) -> bool:
+        """浏览器空闲超过 idle_seconds 且无活跃会话/任务时自动退出，释放常驻内存。"""
+        if idle_seconds <= 0 or not self.is_running():
+            return False
+        last_act = getattr(self, "_last_activity", 0.0)
+        if time.monotonic() - last_act < idle_seconds:
+            return False
+        with self._start_lock:
+            if not self.is_running():
+                return False
+            last_act = getattr(self, "_last_activity", 0.0)
+            if time.monotonic() - last_act < idle_seconds:
+                return False
             with self._contexts_lock:
-                download_dirs = list(self._download_dirs)
-                self._download_dirs.clear()
-            for directory in download_dirs:
-                shutil.rmtree(directory, ignore_errors=True)
+                if self._active_contexts:
+                    return False
+            if is_busy and is_busy():
+                return False
+            log.info("【浏览器空闲回收】Chromium 已空闲 %.0fs，自动退出以释放内存（下次请求自动拉起）",
+                     time.monotonic() - last_act)
+            self._stop_locked()
+        import gc
+        gc.collect()
+        _malloc_trim()
+        return True
 
     # ---------------- 页面 ----------------
     @property
@@ -625,6 +684,10 @@ class MuseEngine:
             with self._contexts_lock:
                 self._download_dirs.discard(directory)
             local.download_dir = None
+        self._last_activity = time.monotonic()
+        import gc
+        gc.collect()
+        _malloc_trim()
 
     def _open_page(self, proxy: dict | None = None):
         """Create an isolated account context; never fall back to shared cookies."""
@@ -1979,7 +2042,7 @@ class MuseEngine:
       var img=[...document.querySelectorAll('img')].find(function(m){return (m.currentSrc||m.src||'')===src;});
       if(!img) return 'no-poster';
       var box=img.closest('[data-testid^="hatch-chat-attachment-presentation-"]');
-      var b=img.closest('button,[role=button]');
+      var b=img.closest('button,[role=button]') || (box && box.querySelector('[data-hatch-thread-media]'));
       if(!b||!box||!box.contains(b)) return 'no-button';
       if(b.disabled||b.getAttribute('aria-disabled')==='true') return 'disabled';
       b.click(); return 'clicked';
@@ -1989,8 +2052,10 @@ class MuseEngine:
       document.querySelectorAll('video').forEach(function(v){
         var s=v.currentSrc||v.src||'';
         if(!s||stale.indexOf(s)!==-1) return;
-        // 只认查看器对话框里的视频：聊天缩略图和侧栏历史预览里的 <video> 都不算
-        if(!v.closest('[role=dialog],[aria-modal=true]')) return;
+        // 只认查看器对话框/lightbox里的可见视频：聊天缩略图、头像视频和侧栏历史预览都不算
+        if(!v.closest('[role=dialog],[aria-modal=true],[data-hatch-media-lightbox="true"]')) return;
+        if(v.closest('[aria-hidden=true]') || v.closest('[data-testid^="hatch-chat-attachment-presentation-"]')) return;
+        if(!v.offsetWidth || !v.offsetHeight) return;
         if(!(v.videoWidth>0)||!(v.videoHeight>0)) return;
         if(!(v.duration>0)||!isFinite(v.duration)) return;
         var area=v.videoWidth*v.videoHeight;
@@ -2000,7 +2065,7 @@ class MuseEngine:
     })(%s)"""
     _DIALOG_VIDEO_SRCS_JS = (
         "JSON.stringify([].slice.call(document.querySelectorAll("
-        "'[role=dialog] video,[aria-modal=true] video')).map(function(v){"
+        "'[role=dialog] video,[aria-modal=true] video,[data-hatch-media-lightbox=\"true\"] video')).map(function(v){"
         "return v.currentSrc||v.src||'';}))"
     )
 

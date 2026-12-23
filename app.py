@@ -3411,6 +3411,50 @@ def _cleanup_storage_sync() -> dict:
     return {"removed_temp": removed_temp, "removed_media": removed_media}
 
 
+def _has_active_browser_work() -> bool:
+    if GEN_LOCK.locked() or ACCOUNT_POOL.busy_accounts:
+        return True
+    return any(t.get("status") in ("queued", "processing") for t in store.tasks.values())
+
+
+async def _browser_idle_reaper_loop():
+    """按需回收空闲 Chromium 进程，空闲时释放 ~200-400 MiB 内存。"""
+    idle_timeout = getattr(CFG, "browser_idle_timeout", 0)
+    if idle_timeout <= 0:
+        return
+    log.info("【浏览器空闲回收】已启用，空闲阈值: %ds（下次请求自动拉起）", idle_timeout)
+    check_interval = max(10, min(30, idle_timeout // 3))
+    while True:
+        await asyncio.sleep(check_interval)
+        try:
+            await asyncio.to_thread(engine.stop_if_idle, idle_timeout, _has_active_browser_work)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("【浏览器空闲回收】巡检异常: %s", exc)
+
+
+async def _media_cleanup_loop():
+    """内置媒体、日志与 profile 膨胀自动清理协程（复用主进程，不再额外常驻 Python 进程）。"""
+    interval = max(60, int(os.environ.get("MUSE2API_MEDIA_CLEAN_INTERVAL", "1800") or "1800"))
+    script_path = os.path.abspath(os.path.join(CFG.base_dir, "..", "cleanup_media.py"))
+    if not os.path.isfile(script_path):
+        return
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_muse2api_cleanup_media", script_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("【自动清理】加载 %s 失败: %s", script_path, exc)
+        return
+    log.info("【自动清理】内置协程已启用（间隔 %ds，脚本 %s）", interval, script_path)
+    while True:
+        try:
+            await asyncio.to_thread(mod.cleanup_once, False)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("【自动清理】巡检异常: %s", exc)
+        await asyncio.sleep(interval)
+
+
 async def _keepalive_loop():
     """后台常驻守护任务：每 15 分钟轮询一次账号健康状态（48h VM 保活 + 30d One-Tap 免密续签）。"""
     log.info("【自动保活守护进程】已启动，检测周期: 15 分钟（已启用 One-Tap 30d/90d 自动免密续签）")
@@ -3423,10 +3467,13 @@ async def _keepalive_loop():
         await asyncio.to_thread(_check_update_sync, True)
     except Exception:
         pass
-    try:
-        await asyncio.to_thread(_warmup_browser_sync)
-    except Exception as e:  # noqa: BLE001
-        log.warning("【浏览器预热】异常: %s", e)
+    if getattr(CFG, "browser_warmup", True):
+        try:
+            await asyncio.to_thread(_warmup_browser_sync)
+        except Exception as e:  # noqa: BLE001
+            log.warning("【浏览器预热】异常: %s", e)
+    else:
+        log.info("【浏览器预热】已禁用 (MUSE2API_BROWSER_WARMUP=0)，将在首次请求时按需启动")
     tick = 0
     while True:
         tick += 1
@@ -3813,6 +3860,8 @@ async def _startup():
         log.warning("【并行生成】最近的任务遇到过 muse.ai 过载，视频将先按并行模式生成")
     _init_api_key()
     asyncio.create_task(_keepalive_loop())
+    asyncio.create_task(_browser_idle_reaper_loop())
+    asyncio.create_task(_media_cleanup_loop())
 
 
 @app.on_event("shutdown")

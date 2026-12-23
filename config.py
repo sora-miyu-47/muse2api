@@ -75,6 +75,12 @@ class Config:
     # 浏览器
     chromium: str = field(default_factory=_detect_chromium)
     cdp_port: int = field(default_factory=lambda: int(_env("MUSE2API_CDP_PORT", "19210")))
+    # 按需启动与空闲回收：空闲超过 browser_idle_timeout 秒后自动关闭 Chromium 释放内存（0 = 常驻不回收）。
+    browser_idle_timeout: int = field(
+        default_factory=lambda: max(0, int(_env("MUSE2API_BROWSER_IDLE_TIMEOUT", "0"))))
+    # 启动时是否预热浏览器（设为 0 时按需拉起，空闲时内存占用接近 0）。
+    browser_warmup: bool = field(
+        default_factory=lambda: _env("MUSE2API_BROWSER_WARMUP", "1").strip() != "0")
     home_dir: str = field(default_factory=lambda: _env("MUSE2API_HOME_DIR", os.path.expanduser("~")))
     extra_path: str = field(default_factory=lambda: _env("MUSE2API_EXTRA_PATH", "/snap/bin"))
     site_url: str = field(default_factory=lambda: _env("MUSE2API_SITE", "https://muse.ai/"))
